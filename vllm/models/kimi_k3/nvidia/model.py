@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Hashable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from torch import nn
@@ -561,6 +561,23 @@ class KimiMoE(nn.Module):
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
                 max_num_tokens = cdiv(max_num_tokens, self.tp_size)
+            activation = MegaMoEActivation(
+                "situ",
+                alpha=activation_situ_beta or 1.0,
+                beta=activation_situ_linear_beta or 0.0,
+            )
+            forced = envs.VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION
+            if forced:
+                # Same shapes and weights, different fused activation kernel.
+                # Outputs are numerically wrong; this only serves to tell whether
+                # a device-side hang is specific to the SiTU kernel.
+                logger.warning_once(
+                    "Overriding the MegaMoE activation from %r to %r; numerical "
+                    "results are invalid and this must not be used for serving.",
+                    activation.name,
+                    forced,
+                )
+                activation = MegaMoEActivation(cast(Literal["swiglu", "situ"], forced))
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
@@ -570,11 +587,7 @@ class KimiMoE(nn.Module):
                 top_k=num_experts_per_token,
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=self.padded_moe_intermediate_size,
-                activation=MegaMoEActivation(
-                    "situ",
-                    alpha=activation_situ_beta or 1.0,
-                    beta=activation_situ_linear_beta or 0.0,
-                ),
+                activation=activation,
                 weight_format=MEGA_MOE_MXFP4,
                 prefix=f"{prefix}.experts",
             )

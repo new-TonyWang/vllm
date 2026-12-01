@@ -318,7 +318,7 @@ def _maybe_configure_pdl() -> None:
     _pdl_configured = True
     dg = _import_deep_gemm() if has_deep_gemm() else None
     if dg is not None and current_platform.is_arch_support_pdl():
-        _apply_pdl(dg, True)
+        _apply_pdl(dg, envs.VLLM_KIMI_K3_MEGA_MOE_PDL)
 
 
 def _lazy_init() -> None:
