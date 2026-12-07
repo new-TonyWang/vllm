@@ -12,8 +12,8 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -471,10 +471,8 @@ class PPHandler:
     default stream isn't gated by the matching peer call. Step T's recv is
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
-    The broadcasts (`broadcast_specs`) use the PP transport when it carries
-    them, and otherwise a dedicated NCCL communicator (sibling of the PP
-    `device_group`), so they do not serialize on the wire with the
-    inter-stage hidden-state p2p ops.
+    The sampled-token relay owns its communication resources separately from
+    the inter-stage hidden-state p2p ops.
     """
 
     def __init__(
@@ -735,6 +733,7 @@ class PPHandler:
         self.queue.append(None)
         if slot is None:
             return None
+        slot.ready.wait(self.main_stream)
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
@@ -749,7 +748,6 @@ class PPHandler:
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
-        slot.ready.wait(self.main_stream)
         return dict(
             sampled_tokens=slot.sampled_tokens,
             num_sampled=slot.num_sampled,
@@ -812,4 +810,3 @@ class PPHandler:
         self.relay.post_send(
             sampled_token_ids, num_sampled, num_rejected, self.main_stream
         )
-
