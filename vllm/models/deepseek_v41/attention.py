@@ -1587,13 +1587,14 @@ class DeepseekV4Indexer(nn.Module):
                 candidate_blocks=candidate_block_buffer,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,
+                widen_decode_kv=owns_k,
             )
         # The fused Q kernel writes the per-head weights in the dtype the
         # scoring kernels take, so no cast runs per step. Its FP8 path emits
         # fp32 only (the Q scale is folded in); the sparse layer casts those,
         # as the dense SM100 path does.
         self.indexer_weights_dtype = (
-            self.mqa_cls.weights_dtype
+            mqa_cls.weights_dtype
             if use_sparse_logits and self.use_fp4_kv
             else torch.float32
         )

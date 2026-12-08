@@ -183,3 +183,16 @@ if __name__ == "__main__":
 ```
 
 For more detailed and up-to-date examples, see the [`llm-compressor` official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples/quantization_kv_cache).
+
+## MXFP4 sparse indexer cache on Hopper
+
+For the DeepSeek sparse indexer, `attention_config.indexer_kv_dtype="mxfp4"`
+selects the indexer's key format independently of the main attention KV cache.
+On SM90, dense decode stores packed FP4 keys and widens only referenced pages
+for DeepGEMM's paged FP8 logits kernel. Requests sharing a physical prefix
+page widen it once per KV source. The kernel requires a DeepGEMM build with
+SM90 paged support for the configured page size (32 or 64 compressed entries).
+DeepSeek V4.1 candidate consumers on SM90 score packed MXFP4 pages directly
+with CuTeDSL during decode and long prefills. Set `indexer_sparse_logits=false`
+to use dense candidate masking instead. Adaptive verification and decode
+context parallelism are not supported for SM90 MXFP4.

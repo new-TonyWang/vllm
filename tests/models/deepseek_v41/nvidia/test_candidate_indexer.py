@@ -43,8 +43,21 @@ pytestmark = pytest.mark.skipif(
         pytest.param(
             {"attention_config": {"indexer_kv_dtype": "mxfp4"}},
             True,
-            id="cache-validation",
+            id="mxfp4-default",
         ),
+        *[
+            pytest.param(
+                {
+                    "attention_config": {
+                        "indexer_kv_dtype": "mxfp4",
+                        "indexer_sparse_logits": enabled,
+                    }
+                },
+                enabled,
+                id=f"mxfp4-{enabled}",
+            )
+            for enabled in (False, True)
+        ],
         pytest.param(
             {
                 "tensor_parallel_size": 2,

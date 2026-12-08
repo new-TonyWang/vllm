@@ -18,6 +18,7 @@ from vllm.utils.import_utils import has_cutedsl
 
 # MXFP4: 32 elements per block, packed 2 nibbles per byte, ue8m0 block scale.
 MXFP4_BLOCK_SIZE = 32
+_IS_SM90 = tl.constexpr(current_platform.is_device_capability_family(90))
 
 
 @triton.jit
@@ -37,6 +38,10 @@ def _get_cos_sin(
 
 @triton.jit
 def _fp32x2_to_fp4x2(x_lo, x_hi):
+    if _IS_SM90:
+        lo = _fp32_to_fp4_sm90(x_lo)
+        hi = _fp32_to_fp4_sm90(x_hi)
+        return (lo | (hi << 4)).to(tl.uint8)
     # NOTE: $1 is high nibble, $2 is low nibble
     return tl.inline_asm_elementwise(
         """
@@ -52,6 +57,22 @@ def _fp32x2_to_fp4x2(x_lo, x_hi):
         is_pure=True,
         pack=1,
     ).to(tl.uint8)
+
+
+@triton.jit
+def _fp32_to_fp4_sm90(x):
+    # SM90 lacks cvt.e2m1x2; preserve its round-to-nearest-even semantics.
+    abs_x = tl.minimum(tl.abs(x), 6.0)
+    code = tl.zeros(abs_x.shape, dtype=tl.uint8)
+    code = tl.where(abs_x > 0.25, 1, code)
+    code = tl.where(abs_x >= 0.75, 2, code)
+    code = tl.where(abs_x > 1.25, 3, code)
+    code = tl.where(abs_x >= 1.75, 4, code)
+    code = tl.where(abs_x > 2.5, 5, code)
+    code = tl.where(abs_x >= 3.5, 6, code)
+    code = tl.where(abs_x > 5.0, 7, code)
+    sign = ((x.to(tl.int32, bitcast=True) >> 31) & 1).to(tl.uint8) << 3
+    return code | sign
 
 
 @triton.jit
@@ -615,7 +636,8 @@ def fused_indexer_q_rope_quant(
             dtype=torch.uint8,
             device=index_q.device,
         )
-        if has_cutedsl():
+        # The DSL quantizer emits native E2M1 conversion (SM100+).
+        if has_cutedsl() and not current_platform.is_device_capability_family(90):
             # lazily import, otherwise some tests fail due to CUDA driver init failure.
             from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
                 _INDEXER_Q_MXFP4_KERNEL,

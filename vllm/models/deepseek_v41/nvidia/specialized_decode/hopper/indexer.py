@@ -127,6 +127,7 @@ def dsv41_hopper_sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    widen_decode_kv: bool = True,
 ) -> torch.Tensor:
     """The stock `sparse_attn_indexer` with the same arguments, whose
     two-level calls on steps of only decode rows bound their candidate work
@@ -222,6 +223,7 @@ def dsv41_hopper_sparse_attn_indexer(
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
             topk_backend=topk_backend,
+            widen_decode_kv=widen_decode_kv,
         )
     finally:
         if row_shard is not None:
@@ -383,6 +385,7 @@ def _dsv41_hopper_sparse_attn_indexer_fake(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    widen_decode_kv: bool = True,
 ) -> torch.Tensor:
     """The op's output buffer, for tracing."""
     return topk_indices_buffer
@@ -451,6 +454,7 @@ class HopperSparseAttnIndexer(SparseAttnIndexer):
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
+            widen_decode_kv=self.widen_decode_kv,
         )
 
 

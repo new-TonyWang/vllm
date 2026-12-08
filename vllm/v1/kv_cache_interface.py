@@ -524,6 +524,8 @@ class AttentionSpec(KVCacheSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class MLAAttentionSpec(AttentionSpec):
+    # Uncompressed tokens per kernel page for the SM90 compact indexer workspace.
+    compact_indexer_block_size: int | None = None
     # TODO(Lucas/Chen): less hacky way to do this
     cache_dtype_str: str | None = None
     # DeepseekV4 only fields. Non-DeepseekV4 MLA models leave these at defaults.

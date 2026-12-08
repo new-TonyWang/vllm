@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     compute_layout_strides,
+    get_block_table_width,
 )
 
 if TYPE_CHECKING:
@@ -1336,6 +1337,61 @@ def get_pipeline_stages(
     )
 
 
+def _reserve_compact_indexer_workspace(
+    config: VllmConfig,
+    groups: list[KVCacheGroup],
+    budget: int,
+    builder: KVCacheConfigBuilder,
+) -> int:
+    # The dummy forward has no bound cache. Size the persistent buffers here,
+    # once per spec and ubatch, before assigning the remainder to KV blocks.
+    marked = [
+        (g, s)
+        for g in groups
+        for s in set(g.kv_cache_specs.values())
+        if isinstance(s, MLAAttentionSpec) and s.compact_indexer_block_size
+    ]
+    if not marked:
+        return budget
+    pool = _pool_bytes_per_block_from_builder(builder, config, groups)
+    max_reqs = config.scheduler_config.max_num_seqs
+    rows = min(
+        max_reqs * (1 + config.num_speculative_tokens),
+        config.scheduler_config.max_num_batched_tokens,
+    )
+    layouts = []
+    fixed = 0
+    for group, spec in marked:
+        bs = spec.compact_indexer_block_size
+        assert bs is not None
+        split = group.block_size // bs
+        page = spec.get_num_kernel_states(bs)
+        width = (
+            get_block_table_width(
+                group.max_num_blocks_per_req(config), group.block_size
+            )
+            * split
+        )
+        # A packed, split cache view may span other layers' pages. Only its
+        # lookup arrays (two int32s per physical ID) address that whole span.
+        span = max(split, pool // (page * 68)) if split > 1 else 1
+        layouts.append((span, max_reqs * width, page * 132 + 4))
+        fixed += 4 * (rows * width + 1)
+    copies = config.parallel_config.num_ubatches
+    lo, hi = 0, max(0, budget // pool)
+    while lo < hi:
+        blocks = (lo + hi + 1) // 2
+        aux = fixed + sum(
+            blocks * span * 8 + min(blocks * span, cap) * page_bytes
+            for span, cap, page_bytes in layouts
+        )
+        if blocks * pool + copies * aux <= budget:
+            lo = blocks
+        else:
+            hi = blocks - 1
+    return lo * pool
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1382,6 +1438,11 @@ def get_kv_cache_configs(
     projected_groups_per_worker = [
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in layer_configs
+    ]
+
+    available_memory = [
+        _reserve_compact_indexer_workspace(vllm_config, groups, budget, builder)
+        for groups, budget in zip(projected_groups_per_worker, available_memory)
     ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually

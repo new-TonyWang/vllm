@@ -141,9 +141,12 @@ def _reference(
             marks=pytest.mark.skipif(
                 not (
                     current_platform.is_cuda()
-                    and current_platform.is_device_capability_family(100)
+                    and (
+                        current_platform.is_device_capability_family(90)
+                        or current_platform.is_device_capability_family(100)
+                    )
                 ),
-                reason="MXFP4 indexer cache requires an SM100-family GPU",
+                reason="MXFP4 indexer cache requires an SM90/SM100-family GPU",
             ),
         ),
     ],
@@ -370,8 +373,11 @@ def test_indexer_k_inserts_only_valid_groups_into_padded_pages(
         indexer_k_norm_rope_store,
     )
 
-    if use_fp4 and not current_platform.is_device_capability_family(100):
-        pytest.skip("MXFP4 indexer cache requires an SM100-family GPU")
+    if use_fp4 and not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ):
+        pytest.skip("MXFP4 indexer cache requires an SM90/SM100-family GPU")
     torch.manual_seed(17)
     device = "cuda"
     k_pre = torch.randn(num_tokens + 3, 128, device=device, dtype=torch.bfloat16)

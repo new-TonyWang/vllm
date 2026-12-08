@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -100,11 +100,28 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
-    if use_fp4 and not current_platform.is_device_capability_family(100):
+    if use_fp4 and current_platform.is_device_capability_family(90):
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            raise NotImplementedError(
+                "indexer_kv_dtype='mxfp4' on SM90 does not support DCP"
+            )
+        if (
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.enable_adaptive_verification
+        ):
+            raise NotImplementedError(
+                "indexer_kv_dtype='mxfp4' on SM90 does not support adaptive "
+                "verification"
+            )
+        return True
+    if use_fp4 and not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ):
         raise ValueError(
-            "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "indexer_kv_dtype='mxfp4' requires Hopper or Blackwell datacenter "
+            "GPUs (sm_90/sm_10x); sm_120 (consumer Blackwell) and earlier "
+            "architectures are not supported."
         )
     return use_fp4
 
@@ -218,6 +235,21 @@ class PrepareUniformDecodeKernel(
 
 
 class DeepseekV32IndexerBackend(AttentionBackend):
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if (
+            isinstance(spec, MLAAttentionSpec)
+            and spec.state_content_size_bytes == 68
+            and current_platform.is_device_capability_family(90)
+        ):
+            sizes = cls.get_supported_kernel_block_sizes(spec)
+            candidates = [
+                b for b in sizes if isinstance(b, int) and spec.block_size % b == 0
+            ]
+            if candidates:
+                return replace(spec, compact_indexer_block_size=max(candidates))
+        return spec
+
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
@@ -703,6 +735,66 @@ class DeepseekV32IndexerPrefillMetadata:
     shardq_rows: torch.Tensor | None = None
 
 
+@triton.jit
+def _compact_page_table_kernel(
+    Table,
+    Lens,
+    Seen,
+    ToCompact,
+    Active,
+    Count,
+    Remapped,
+    width,
+    table_stride,
+    out_stride,
+    lens_stride,
+    lens_col_stride,
+    physical_pages,
+    cap,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    COLS: tl.constexpr,
+    ASSIGN: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * COLS + tl.arange(0, COLS)
+    lens = tl.load(Lens + row * lens_stride + tl.arange(0, N) * lens_col_stride)
+    valid = (cols < width) & (cols < tl.cdiv(tl.maximum(tl.max(lens, 0), 0), P))
+    phys = tl.load(Table + row.to(tl.int64) * table_stride + cols, valid, other=-1)
+    valid = valid & (phys >= 0) & (phys < physical_pages)
+    if ASSIGN:
+        old = tl.atomic_xchg(Seen + phys, 1, mask=valid, sem="relaxed")
+        first = valid & (old == 0)
+        # Reserve the whole tile with one counter update.
+        base = tl.atomic_add(Count, tl.sum(first.to(tl.int32), 0), sem="relaxed")
+        cid = base + tl.cumsum(first.to(tl.int32), 0) - 1
+        tl.store(Active + cid, phys, first & (cid < cap))
+        tl.store(ToCompact + phys, cid, first & (cid < cap))
+    else:
+        # Zero is a safe TMA fallback page, not a validity sentinel.
+        cid = tl.load(ToCompact + phys, valid, other=0)
+        tl.store(Remapped + row.to(tl.int64) * out_stride + cols, cid, cols < width)
+
+
+@triton.jit
+def _clear_active_pages(Seen, Active, Count, cap, TILE: tl.constexpr):
+    start = tl.program_id(0) * TILE
+    count = tl.minimum(tl.load(Count), cap)
+    while start < count:
+        ids = start + tl.arange(0, TILE)
+        phys = tl.load(Active + ids, ids < count, other=0)
+        tl.store(Seen + phys, 0, ids < count)
+        start += tl.num_programs(0) * TILE
+
+
+@dataclass(slots=True)
+class CompactDecodePages:
+    active: torch.Tensor
+    count: torch.Tensor
+    table: torch.Tensor
+    kv: torch.Tensor
+
+
 @dataclass(slots=True)
 class DeepSeekV32IndexerDecodeMetadata:
     block_table: torch.Tensor
@@ -714,6 +806,7 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_lens: torch.Tensor
     requires_padding: bool
     schedule_metadata: torch.Tensor
+    compact: CompactDecodePages | None = None
     global_seq_lens: torch.Tensor | None = None
     per_req_decode_lens: torch.Tensor | None = None
     decode_is_uniform: bool = True
@@ -1197,6 +1290,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 device=self.device,
             )
         # DCP not supported yet
+        self.compact_decode = (
+            self.indexer_uses_fp4 and current_platform.is_device_capability_family(90)
+        )
+        self.compact_pages: CompactDecodePages | None = None
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
 
     def _dcp_localize_decode_seq_lens(
@@ -1356,6 +1453,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     + 1
                     + self.offsets_buffer[:max_decode_len]
                 ).clamp_(min=0)
+                if self.compact_decode and requires_padding:
+                    # Q is left-packed. Keep the final column equal to the
+                    # longest visible context (DeepGEMM schedules from it).
+                    seq_lens_buffer[:] = (
+                        (
+                            seq_lens[:, None]
+                            - decode_lens[:, None]
+                            + self.offsets_buffer[:max_decode_len]
+                            + 1
+                        )
+                        .clamp_min_(0)
+                        .minimum(seq_lens[:, None])
+                    )
                 seq_lens = seq_lens_buffer
             return seq_lens, block_table, decode_lens, num_decodes, requires_padding
 
@@ -1883,7 +1993,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     seq_lens,
                     self.kv_cache_spec.num_states,
                     self.num_sms,
-                    indices=decode_indices,
+                    indices=(
+                        None
+                        if current_platform.is_device_capability_family(90)
+                        else decode_indices
+                    ),
                 )
                 schedule_metadata = self.scheduler_metadata_buffer[: metadata.shape[0]]
                 schedule_metadata[:] = metadata
@@ -1902,6 +2016,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc=common_attn_metadata.query_start_loc[: num_decodes + 1],
             )
 
+            if self.compact_decode:
+                self._refresh_sm90_compact_decode_pages(decode_metadata)
+
         attn_metadata = DeepseekV32IndexerMetadata(
             seq_lens=common_attn_metadata.seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
@@ -1916,6 +2033,98 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         return attn_metadata
+
+    def prepare_compact_decode_pages(self, physical: int) -> None:
+        if not self.compact_decode or self.compact_pages is not None:
+            return
+        page_size = self.kv_cache_spec.num_states
+        cap = max(
+            1,
+            min(
+                physical,
+                self.vllm_config.scheduler_config.max_num_seqs
+                * self.expanded_block_table_buffer.shape[1],
+            ),
+        )
+        self.compact_seen = self.arange_buffer.new_zeros(physical)
+        self.page_to_compact = self.arange_buffer.new_empty(physical)
+        self.compact_pages = CompactDecodePages(
+            self.arange_buffer.new_empty(cap),
+            self.arange_buffer.new_zeros(1),
+            torch.empty_like(self.expanded_block_table_buffer),
+            torch.empty(
+                (cap, page_size, 1, 132), dtype=torch.uint8, device=self.device
+            ),
+        )
+
+    def compact_sm90_page_table(
+        self,
+        table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        physical_pages: int | None = None,
+    ) -> CompactDecodePages:
+        """Deduplicate active physical KV pages and remap `table` to compact IDs."""
+        page_size = self.kv_cache_spec.num_states
+        if self.compact_pages is None:
+            # Standalone builders may not have gone through runner cache binding.
+            if physical_pages is None:
+                layer = self.vllm_config.compilation_config.static_forward_context[
+                    self.layer_names[0]
+                ]
+                physical_pages = layer.kv_cache.shape[0]
+            self.prepare_compact_decode_pages(physical_pages)
+        assert self.compact_pages is not None
+        pages = self.compact_pages
+        rows, width = table.shape
+        remapped = (
+            pages.table[:rows, :width]
+            if rows <= pages.table.shape[0] and width <= pages.table.shape[1]
+            else torch.empty_like(table)
+        )
+        assert (
+            remapped.shape == table.shape
+            and table.stride(1) == 1
+            and remapped.stride(1) == 1
+        )
+        pages.count.zero_()
+        if rows and width:
+            for assign in (True, False):
+                _compact_page_table_kernel[(rows, triton.cdiv(width, 128))](
+                    table,
+                    seq_lens,
+                    self.compact_seen,
+                    self.page_to_compact,
+                    pages.active,
+                    pages.count,
+                    remapped,
+                    width,
+                    table.stride(0),
+                    remapped.stride(0),
+                    *seq_lens.stride(),
+                    self.compact_seen.numel(),
+                    pages.active.numel(),
+                    page_size,
+                    seq_lens.shape[1],
+                    128,
+                    assign,
+                )
+            _clear_active_pages[
+                (min(self.num_sms, triton.cdiv(pages.active.numel(), 128)),)
+            ](
+                self.compact_seen,
+                pages.active,
+                pages.count,
+                pages.active.numel(),
+                128,
+            )
+        return CompactDecodePages(pages.active, pages.count, remapped, pages.kv)
+
+    def _refresh_sm90_compact_decode_pages(
+        self, decode: DeepSeekV32IndexerDecodeMetadata
+    ) -> None:
+        decode.compact = self.compact_sm90_page_table(
+            decode.block_table, decode.seq_lens
+        )
 
     def update_draft_decode_metadata(
         self,
@@ -1960,13 +2169,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         else:
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
+        if self.compact_decode:
+            self._refresh_sm90_compact_decode_pages(decode)
 
         if current_platform.is_cuda() and has_deep_gemm():
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
                 self.kv_cache_spec.num_states,
                 self.num_sms,
-                indices=decode.indices,
+                indices=None
+                if current_platform.is_device_capability_family(90)
+                else decode.indices,
             )
             assert schedule_metadata.shape == decode.schedule_metadata.shape
             decode.schedule_metadata.copy_(schedule_metadata)

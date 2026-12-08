@@ -442,11 +442,23 @@ def bind_kv_caches(
     """Bind per-layer KV cache views to the attention layers."""
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
+    attn_groups = tuple(attn_groups)
     bindable_caches = map_kv_caches_to_kernel_blocks(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,
     )
     bind_kv_cache_to_layers(bindable_caches, forward_context)
+    if vllm_config.attention_config.indexer_kv_dtype == "mxfp4":
+        from vllm.v1.attention.backends.mla.indexer import (
+            DeepseekV32IndexerMetadataBuilder,
+        )
+
+        for group in attn_groups:
+            cache = bindable_caches.get(group.layer_names[0])
+            if cache is not None:
+                for builder in group.metadata_builders:
+                    if isinstance(builder, DeepseekV32IndexerMetadataBuilder):
+                        builder.prepare_compact_decode_pages(cache.shape[0])
     return kv_caches
 
 

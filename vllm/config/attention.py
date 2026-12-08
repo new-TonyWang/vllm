@@ -123,7 +123,7 @@ class AttentionConfig:
     """Score only candidate blocks in the DeepSeek V4.1 two-level indexer.
     None (default) enables it on SM90 and supported SM100 configurations;
     True forces it; False uses dense scoring. Requires no context parallelism.
-    SM90 uses CuTe DSL with FP8 cache and dense fallback for short prefills.
+    SM90 uses CuTe DSL with FP8 or MXFP4 cache and dense fallback for short prefills.
     Unsupported cache, model geometry or microbatching raises at initialization,
     including with the default None.
     SM100 requires DeepGEMM >= 2.8 and DeepSelect (FP8/MXFP4 cache).

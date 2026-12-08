@@ -965,7 +965,7 @@ def test_deep_select_topk_bounds_nan_rows():
 def _skip_unless_sm100_sparse_kernels():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100 required")
-    deep_gemm = pytest.importorskip("vllm.third_party.deep_gemm")
+    deep_gemm = pytest.importorskip("deep_gemm")
     if not hasattr(deep_gemm, "fp8_fp4_sparse_mqa_logits"):
         pytest.skip("DeepGEMM >= 2.8 required for sparse MQA logits")
     from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
@@ -978,7 +978,7 @@ def _skip_unless_sm100_sparse_kernels():
 
 
 def _quant_fp4(x: torch.Tensor):
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp4
+    from deep_gemm.utils import per_token_cast_to_fp4
 
     return per_token_cast_to_fp4(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
 
@@ -991,7 +991,7 @@ def _quant_k(x: torch.Tensor, kv_dtype: str):
     e4m3 with one power-of-two scale per row, stored as four equal UE8M0
     bytes (the SM100 FP8 indexer cache layout)."""
     if kv_dtype == "mxfp4":
-        from vllm.third_party.deep_gemm.utils import cast_back_from_fp4
+        from deep_gemm.utils import cast_back_from_fp4
 
         fp, sf = _quant_fp4(x)
         deq = cast_back_from_fp4(fp, sf, gran_k=32, use_packed_ue8m0=True)
@@ -1213,8 +1213,15 @@ def test_candidate_logits_int32_page_ids(page_size: int):
         (16, 8, 6, 128, 16, 256),
     ],
 )
+@pytest.mark.parametrize("use_fp4", [False, True])
 def test_candidate_logits_layout_and_graph(
-    page_size: int, block_size: int, next_n: int, pad: int, offset: int, tile: int
+    page_size: int,
+    block_size: int,
+    next_n: int,
+    pad: int,
+    offset: int,
+    tile: int,
+    use_fp4: bool,
 ):
     """Direct paged reads preserve causal bounds, strided rows and graph replay.
 
@@ -1243,20 +1250,51 @@ def test_candidate_logits_layout_and_graph(
         torch.float8_e4m3fn
     )
     scales = torch.exp2(torch.randint(-4, 1, (pages, page_size), device="cuda").float())
-    page_bytes = page_size * 132
+    record = 68 if use_fp4 else 132
+    page_bytes = page_size * record
     backing = torch.empty(
         pages * (page_bytes + pad) + offset, dtype=torch.uint8, device="cuda"
     )
     cache = backing.as_strided(
-        (pages, page_size, 132), (page_bytes + pad, 132, 1), offset
+        (pages, page_size, record), (page_bytes + pad, record, 1), offset
     )
-    cache.view(pages, page_bytes).copy_(
-        torch.cat((key.view(torch.uint8).flatten(1), scales.view(torch.uint8)), dim=1)
-    )
+    if use_fp4:
+        from vllm.model_executor.kernels.attention.dsa.fp4_to_fp8 import (
+            widen_fp4_to_fp8,
+        )
+
+        packed = torch.randint(
+            256, (pages, page_size, 64), device="cuda", dtype=torch.uint8
+        )
+        exps = torch.randint(
+            125, 128, (pages, page_size, 4), device="cuda", dtype=torch.uint8
+        )
+        # Exercise subnormal vector scales and underflows at shift=19, not
+        # just the normal exponents emitted by random Gaussian quantization.
+        exps[:, 0] = torch.tensor([0, 1, 3, 6], device="cuda")
+        exps[:, 1] = torch.tensor([127, 108, 105, 127], device="cuda")
+        key, scales = widen_fp4_to_fp8(packed, exps)
+        cache.flatten(1).copy_(torch.cat((packed.flatten(1), exps.flatten(1)), 1))
+    else:
+        cache.flatten(1).copy_(
+            torch.cat((key.view(torch.uint8).flatten(1), scales.view(torch.uint8)), 1)
+        )
+    fp8_cache = torch.cat(
+        (key.view(torch.uint8).flatten(1), scales.view(torch.uint8)), 1
+    ).view(pages, page_size, 132)
     q = torch.randint(-4, 5, (rows, 36, 128), device="cuda").to(torch.float8_e4m3fn)[
         :, :32
     ]
     weights = (torch.randint(-8, 9, (rows, 39), device="cuda").float() / 128)[:, :32]
+    if use_fp4:
+        # One nonzero query component makes the independent dequantization
+        # oracle exact, even for subnormals (no WGMMA accumulation rounding).
+        r = torch.arange(rows, device="cuda")
+        probe_dim = (37 * r) % 128
+        probe = torch.zeros_like(q, dtype=torch.float32)
+        probe[r, r % 32, probe_dim] = 1
+        probe = probe.to(q.dtype)
+        unit_weights = torch.ones_like(weights)
     candidates = _make_candidates(lens, count, block_size).cuda()
     candidates = candidates[:, torch.randperm(count, device="cuda")]
     starts = torch.zeros_like(lens)
@@ -1278,16 +1316,20 @@ def test_candidate_logits_layout_and_graph(
             page_size=page_size,
             sparse_block_size=block_size,
         )
+        score(q, cache, weights, out, use_fp4)
+
+    def score(query, kv, w, dest, fp4):
         candidate_paged_logits(
-            q,
-            cache,
-            weights,
+            query,
+            kv,
+            w,
             si,
             physical_blocks,
             end,
-            out,
+            dest,
             sparse_block_size=block_size,
             tile_tokens=tile,
+            use_fp4=fp4,
         )
 
     def reference():
@@ -1300,16 +1342,39 @@ def test_candidate_logits_layout_and_graph(
             .long()
         )
         page = table[row_indices.long()[:, None], positions // page_size].long()
-        keys = key.float()[page, positions % page_size]
-        scale = scales[page, positions % page_size]
-        dots = torch.einsum("rhd,rcd->rhc", q.float(), keys)
-        expected = (dots.relu() * weights[:, :, None]).sum(1) * scale
+        offset = positions % page_size
+        if use_fp4:
+            d = probe_dim[:, None]
+            raw = packed[page, offset, d // 2].int()
+            nib = (raw >> (4 * (d % 2))) & 15
+            mag = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")[nib & 7]
+            val = torch.where(nib < 8, mag, -mag)
+            top = exps[page, offset].amax(-1).int()
+            e = exps[page, offset, d // 32].int()
+            # Round to the common E4M3 grid before applying the UE8M0 scale.
+            k8 = torch.ldexp(val, e - top + 6).to(q.dtype).float()
+            expected = torch.ldexp(k8.relu().double(), top - 133).float()
+        else:
+            keys = key.float()[page, offset]
+            scale = scales[page, offset]
+            dots = torch.einsum("rhd,rcd->rhc", q.float(), keys)
+            expected = (dots.relu() * weights[:, :, None]).sum(1) * scale
         return expected.masked_fill(
             torch.arange(width, device="cuda")[None] >= valid_end[:, None], -torch.inf
         )
 
+    def check():
+        if use_fp4:
+            ref = torch.empty_like(out)
+            score(q, fp8_cache, weights, ref, False)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+            score(probe, cache, unit_weights, ref, True)
+        else:
+            ref = out
+        torch.testing.assert_close(ref, reference(), atol=0, rtol=0)
+
     run()
-    torch.testing.assert_close(out, reference(), atol=0, rtol=0)
+    check()
     original_lens, original_candidates = lens.clone(), candidates.clone()
     lens //= 2
     candidates[:, ::3] = -1
@@ -1318,14 +1383,14 @@ def test_candidate_logits_layout_and_graph(
         run()
     out.fill_(float("nan"))
     graph.replay()
-    torch.testing.assert_close(out, reference(), atol=0, rtol=0)
+    check()
     # A short capture must also handle more candidates and relocated pages.
     lens.copy_(original_lens)
     candidates.copy_(original_candidates)
     table.copy_(table.roll(1, dims=1))
     out.fill_(float("nan"))
     graph.replay()
-    torch.testing.assert_close(out, reference(), atol=0, rtol=0)
+    check()
 
 
 @pytest.mark.skipif(
@@ -1335,29 +1400,35 @@ def test_candidate_logits_layout_and_graph(
     reason="SM90 WGMMA required",
 )
 @pytest.mark.parametrize("large_page_stride", [False, True])
-def test_candidate_logits_large_page_stride(large_page_stride: bool):
+@pytest.mark.parametrize("use_fp4", [False, True])
+def test_candidate_logits_large_page_stride(large_page_stride: bool, use_fp4: bool):
     """Both TMA and interleaved KV pools need offsets beyond int32-word range."""
     from vllm.models.deepseek_v41.nvidia.ops.candidate_paged_logits import (
         candidate_paged_logits,
     )
 
     page_size = 32
-    stride = (1 << 33) + 256 if large_page_stride else page_size * 132
+    record = 68 if use_fp4 else 132
+    stride = (1 << 33) + 256 if large_page_stride else page_size * record
     page = (1 << 33) // stride + 1
     backing = torch.empty(
-        page * stride + page_size * 132, device="cuda", dtype=torch.uint8
+        page * stride + page_size * record, device="cuda", dtype=torch.uint8
     )
-    cache = backing.as_strided((page + 1, page_size, 132), (stride, 132, 1))
-    cache[page].flatten().copy_(
-        torch.cat(
-            (
-                torch.ones(page_size * 128, device="cuda")
-                .to(torch.float8_e4m3fn)
-                .view(torch.uint8),
-                torch.ones(page_size, device="cuda").view(torch.uint8),
+    cache = backing.as_strided((page + 1, page_size, record), (stride, record, 1))
+    if use_fp4:
+        cache[page].flatten()[: page_size * 64].fill_(0x22)
+        cache[page].flatten()[page_size * 64 :].fill_(127)
+    else:
+        cache[page].flatten().copy_(
+            torch.cat(
+                (
+                    torch.ones(page_size * 128, device="cuda")
+                    .to(torch.float8_e4m3fn)
+                    .view(torch.uint8),
+                    torch.ones(page_size, device="cuda").view(torch.uint8),
+                )
             )
         )
-    )
     q = torch.ones((1, 32, 128), device="cuda").to(torch.float8_e4m3fn)
     weights = torch.ones((1, 32), device="cuda")
     indices = torch.arange(8, device="cuda", dtype=torch.int32)[None]
@@ -1365,7 +1436,15 @@ def test_candidate_logits_large_page_stride(large_page_stride: bool):
     end = torch.tensor([page_size], device="cuda", dtype=torch.int32)
     out = torch.empty((1, 64), device="cuda")
     candidate_paged_logits(
-        q, cache, weights, indices, physical_blocks, end, out, sparse_block_size=8
+        q,
+        cache,
+        weights,
+        indices,
+        physical_blocks,
+        end,
+        out,
+        sparse_block_size=8,
+        use_fp4=use_fp4,
     )
     torch.testing.assert_close(
         out[:, :page_size], torch.full_like(out[:, :page_size], 4096), atol=0, rtol=0
@@ -1394,6 +1473,7 @@ def test_candidate_logits_large_page_stride(large_page_stride: bool):
         "full_prefill",
     ],
 )
+@pytest.mark.parametrize("use_fp4", [False, True])
 def test_candidate_indexer_matches_dense(
     tmp_path,
     workspace_init,
@@ -1402,6 +1482,7 @@ def test_candidate_indexer_matches_dense(
     ratio: int,
     ragged: bool,
     batch_kind: str,
+    use_fp4: bool,
 ):
     """Unified candidate scoring preserves dense top-k, including fallback rows."""
     from transformers import LlamaConfig
@@ -1424,6 +1505,7 @@ def test_candidate_indexer_matches_dense(
         "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB",
         "16" if batch_kind == "full_prefill" else "1",
     )
+    max_len = 16384
     LlamaConfig(
         architectures=["LlamaForCausalLM"],
         hidden_size=128,
@@ -1431,7 +1513,7 @@ def test_candidate_indexer_matches_dense(
         num_hidden_layers=1,
         num_attention_heads=4,
         num_key_value_heads=4,
-        max_position_embeddings=16384,
+        max_position_embeddings=max_len,
         index_n_heads=32,
         index_head_dim=128,
         index_topk=512,
@@ -1440,19 +1522,24 @@ def test_candidate_indexer_matches_dense(
     ).save_pretrained(tmp_path)
     config = create_vllm_config(
         model_name=str(tmp_path),
-        max_model_len=16384,
+        max_model_len=max_len,
         block_size=64,
         max_num_seqs=4,
         max_num_batched_tokens=4096 if batch_kind == "full_prefill" else 1024,
     )
     config.attention_config.indexer_sparse_logits = True
+    config.attention_config.indexer_kv_dtype = "mxfp4" if use_fp4 else "fp8"
     if next_n > 1:
         config.speculative_config = SpeculativeConfig(
             method="ngram",
             num_speculative_tokens=next_n - 1,
-            enable_adaptive_verification=ragged,
+            enable_adaptive_verification=ragged and not use_fp4,
         )
-    batch = BatchSpec([529, 8197, 6145, 13], [1 if ragged else next_n, next_n, 13, 13])
+    # Ragged adaptive verification is FP8-only. Exercise uniform native and
+    # flattened speculative decode on MXFP4, not an adaptive request layout.
+    batch = BatchSpec(
+        [529, 8197, 6145, 13], [1 if ragged and not use_fp4 else next_n, next_n, 13, 13]
+    )
     if batch_kind == "prefill":
         batch = BatchSpec(batch.seq_lens[2:], batch.query_lens[2:])
     elif batch_kind == "decode":
@@ -1468,10 +1555,23 @@ def test_candidate_indexer_matches_dense(
     device = torch.device("cuda:0")
     common = create_common_attn_metadata(batch, 64, device)
     lens = torch.tensor(batch.seq_lens, dtype=torch.int32, device=device) // ratio
-    cache, table = _build_paged_cache(lens, 64 // ratio, 128, "fp8", 256)
-    # The shared helper builds SM100's packed UE8M0 scales; SM90 stores FP32.
-    scale_words = cache.flatten(1)[:, (64 // ratio) * 128 :].view(torch.int32)
-    scale_words.view(torch.float32).copy_(torch.exp2((scale_words & 255).float() - 127))
+    cache, table = _build_paged_cache(
+        lens, 64 // ratio, 128, "mxfp4" if use_fp4 else "fp8", 256
+    )
+    if use_fp4:
+        from vllm.model_executor.kernels.attention.dsa.fp4_to_fp8 import (
+            widen_paged_fp4_to_fp8,
+        )
+
+        fp8_cache = cache.new_empty((*cache.shape[:3], 132))
+        pages = torch.arange(cache.shape[0], device=device, dtype=torch.int32)
+        widen_paged_fp4_to_fp8(cache.squeeze(2), pages, pages[-1:] + 1, fp8_cache)
+    else:
+        scale_words = cache.flatten(1)[:, (64 // ratio) * 128 :].view(torch.int32)
+        scale_words.view(torch.float32).copy_(
+            torch.exp2((scale_words & 255).float() - 127)
+        )
+        fp8_cache = cache
     common.block_table_tensor = table
     rows = batch.compute_num_tokens()
     row_lens = torch.cat(
@@ -1487,18 +1587,33 @@ def test_candidate_indexer_matches_dense(
     out = torch.empty((rows, 512), dtype=torch.int32, device=device)
     hidden = torch.empty((rows, 128), device=device)
     q = (torch.randn(rows, 32, 128, device=device) * 16).to(torch.float8_e4m3fn)
+    if use_fp4:
+        qp, qs, _ = _quant_q(q.float().reshape(-1, 128), "mxfp4")
+        q = (qp.reshape(rows, 32, 64).view(torch.uint8), qs.reshape(rows, 32))
+    q_second = tuple(x.flip(0) for x in q) if use_fp4 else q.flip(0)
     weights = torch.randn(rows, 32, device=device) / 16
     with set_current_vllm_config(config):
         k_cache = DeepseekV4IndexerCache(
-            132, torch.uint8, INDEXER_LAYER, config.cache_config, ratio
+            68 if use_fp4 else 132,
+            torch.uint8,
+            INDEXER_LAYER,
+            config.cache_config,
+            ratio,
         )
         k_cache.bind_kv_cache(cache.transpose(1, 2))
         spec = k_cache.get_kv_cache_config(config).spec
-        indexer = CandidateIndexer(k_cache, 512, 128, 16384, out, candidates, 8)
+        indexer = CandidateIndexer(k_cache, 512, 128, max_len, out, candidates, 8)
         builder = k_cache.get_attn_backend().get_builder_cls()(
             spec, [INDEXER_LAYER], config, device, block_table_width=table.shape[1]
         )
         metadata = builder.build(0, common)
+        if use_fp4 and metadata.decode is not None:
+            # L20 has already widened this cache by the time a consumer runs.
+            pages = metadata.decode.compact
+            widen_paged_fp4_to_fp8(
+                cache.squeeze(2), pages.active, pages.count, pages.kv
+            )
+        second = CandidateIndexer(k_cache, 512, 128, max_len, out, candidates, 8)
         context = ForwardContext(
             no_compile_layers=config.compilation_config.static_forward_context,
             attn_metadata={INDEXER_LAYER: metadata},
@@ -1525,12 +1640,49 @@ def test_candidate_indexer_matches_dense(
                 # The previous 1 MiB logits window must not survive into the next.
                 assert len(live_before_window) > 1
                 assert max(live_before_window) - live_before_window[0] < 512 * 1024
-            actual = indexer(hidden, q, None, weights).clone()
-            # A later consumer reuses the prepared pages but has different Q.
-            actual_second = indexer(hidden, q.flip(0), None, weights).clone()
             expected_second = sparse_indexer.SparseAttnIndexer.forward_cuda(
-                indexer, hidden, q.flip(0), None, weights
+                indexer, hidden, q_second, None, weights
             ).clone()
+            widen_calls = 0
+            with monkeypatch.context() as widen_spy:
+                if use_fp4:
+                    from vllm.models.deepseek_v41.nvidia.ops import (
+                        candidate_indexer as cand_mod,
+                    )
+
+                    orig_widen = cand_mod.widen_paged_fp4_to_fp8
+
+                    def spy_widen(*args, **kwargs):
+                        nonlocal widen_calls
+                        widen_calls += 1
+                        return orig_widen(*args, **kwargs)
+
+                    widen_spy.setattr(cand_mod, "widen_paged_fp4_to_fp8", spy_widen)
+                actual = indexer(hidden, q, None, weights).clone()
+                # A later consumer reuses the prepared pages but has different Q.
+                if use_fp4 and batch_kind == "decode":
+                    others = [
+                        CandidateIndexer(k_cache, 512, 128, max_len, out, candidates, 8)
+                        for _ in range(2)
+                    ]
+                    metadata.candidate.prepared = False
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        indexer(hidden, q, None, weights)
+                        for consumer in others:
+                            consumer(hidden, q, None, weights)
+                        second(hidden, q_second, None, weights)
+                    out.fill_(-9)
+                    live = torch.accelerator.memory_allocated()
+                    for _ in range(3):
+                        graph.replay()
+                        torch.accelerator.synchronize()
+                        # Deferred frees may lower the process-wide live count.
+                        assert torch.accelerator.memory_allocated() <= live
+                        live = torch.accelerator.memory_allocated()
+                    actual_second = out.clone()
+                else:
+                    actual_second = second(hidden, q_second, None, weights).clone()
 
         assert metadata.num_decode_tokens == (
             sum(batch.query_lens[:2])
@@ -1543,6 +1695,11 @@ def test_candidate_indexer_matches_dense(
             assert plan is None
         else:
             assert plan is not None and plan.prepared
+            if use_fp4:
+                if batch_kind in ("mixed", "prefill", "chunked_prefill"):
+                    assert plan.fp8_kv is not None and widen_calls == 1
+                else:
+                    assert plan.fp8_kv is None and widen_calls == 0
             torch.testing.assert_close(plan.row_lens, row_lens)
             if batch_kind == "chunked_prefill":
                 assert plan.logits.shape[0] < rows
@@ -1562,12 +1719,20 @@ def test_candidate_indexer_matches_dense(
         )
         for query, actual_topk, expected_topk in (
             (q, actual, expected),
-            (q.flip(0), actual_second, expected_second),
+            (q_second, actual_second, expected_second),
         ):
+            ref_weights = weights
+            if use_fp4:
+                assert isinstance(query, tuple)
+                query_t, sf = sparse_indexer.widen_fp4_to_fp8(*query)
+                ref_weights = weights * sf
+            else:
+                assert isinstance(query, torch.Tensor)
+                query_t = query
             logits = fp8_fp4_paged_mqa_logits(
-                (query[:, None], None),
-                cache,
-                weights,
+                (query_t[:, None], None),
+                fp8_cache,
+                ref_weights,
                 row_lens[:, None],
                 row_table,
                 schedule,

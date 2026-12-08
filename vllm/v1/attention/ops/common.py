@@ -167,6 +167,8 @@ def pack_seq_triton(
     pad_value: float | int = -float("inf"),
     block_t: int = 64,
     block_d: int = 64,
+    *,
+    max_len: int | None = None,
 ) -> torch.Tensor:
     """Pack sequences of different lengths into a batched tensor.
 
@@ -182,6 +184,7 @@ def pack_seq_triton(
             uint8 inputs.
         block_t: block size for time dimension.
         block_d: block size for feature dimension.
+        max_len: Known batch width; avoids reading the maximum length on host.
 
     Returns:
         packed: [B, Lmax, ...] — packed tensor.
@@ -207,7 +210,7 @@ def pack_seq_triton(
         x_reshaped = x
 
     B = lengths.numel()
-    Lmax = int(lengths.max().item())
+    Lmax = max_len if max_len is not None else int(lengths.max().item())
 
     out = torch.empty((B, Lmax, D), device=x.device, dtype=x.dtype)
 
@@ -341,6 +344,8 @@ def unpack_seq_triton(
     lengths: torch.Tensor,
     block_t: int = 64,
     block_d: int = 64,
+    *,
+    num_tokens: int | None = None,
 ) -> torch.Tensor:
     """Unpack a packed decode query tensor back to the original format.
     Efficient Triton implementation.
@@ -350,6 +355,7 @@ def unpack_seq_triton(
         lengths: [B] - sequence lengths for each batch
         block_t: block size for time dimension
         block_d: block size for feature dimension
+        num_tokens: Known output size; avoids reading the length sum on host.
 
     Returns:
         unpacked_tensor: [N, ...] where N = sum(lengths)
@@ -366,7 +372,7 @@ def unpack_seq_triton(
         packed_reshaped = packed_tensor
 
     # Calculate total number of elements
-    N = int(lengths.sum().item())
+    N = num_tokens if num_tokens is not None else int(lengths.sum().item())
 
     out = torch.empty((N, D), device=packed_tensor.device, dtype=packed_tensor.dtype)
 
