@@ -3940,10 +3940,6 @@ class VllmConfig:
                     "SSM state caches, not --enable-mamba-cache-stochastic-"
                     "rounding, which requires an explicit float16 cache"
                 )
-            if self.parallel_config.pipeline_parallel_size > 1:
-                raise ValueError(
-                    "RecoverSSM currently requires pipeline_parallel_size=1"
-                )
             if self.mamba_config.backend != MambaBackendEnum.TRITON:
                 raise ValueError("RecoverSSM requires --mamba-backend triton")
         elif self.mamba_config.backend not in (

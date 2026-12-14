@@ -820,6 +820,9 @@ def test_kda_recoverssm_verify_and_group_commit(
             query_start_loc=query_start_loc,
             state_indices=state_indices,
             spec_query_len=query_len,
+            record_rows=(
+                request_indices if use_request_indices else None
+            ),
         )
 
         normalized_q = q.float() * torch.rsqrt(
@@ -906,6 +909,7 @@ def test_kda_recoverssm_verify_and_group_commit(
         block_table=block_table,
         num_computed_tokens=num_computed_tokens,
         mamba_block_size=mamba_block_size,
+        record_rows=request_indices,
     )
 
     for layer_idx, layer in enumerate(layers):
@@ -954,6 +958,43 @@ def test_kda_recoverssm_verify_and_group_commit(
                         state_indices[seq_idx], 3 : 3 + history_len
                     ]
                 torch.testing.assert_close(actual_boundary_conv, expected_boundary_conv)
+
+
+@torch.inference_mode()
+def test_recoverssm_commit_skips_freed_pp_request(monkeypatch):
+    monkeypatch.setattr(recoverssm_ops, "is_conv_state_dim_first", lambda: True)
+    heads, dim, window = 2, 128, 3
+    conv = torch.randn(3, 3 * heads * dim, window + 2, device=DEVICE).bfloat16()
+    state = torch.randn(3, heads, dim, dim, device=DEVICE) * 0.1
+    records = KDARecoverSSMRecords.allocate(
+        4, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    records.correction.normal_()
+    records.key_gate.normal_()
+    layer = SimpleNamespace(
+        kv_cache=(conv, state),
+        recoverssm_records=records,
+        A_log=torch.randn(heads, device=DEVICE),
+        dt_bias=torch.randn(heads, dim, device=DEVICE),
+        local_num_heads=heads,
+        head_dim=dim,
+        gate_lower_bound=-5.0,
+    )
+    before_conv, before_state = conv.clone(), state.clone()
+    context = KDARecoverSSMCommitContext.create(
+        [layer], spec_query_len=window, max_num_reqs=4
+    )
+    context.commit(
+        torch.tensor([2, 3], dtype=torch.int32, device=DEVICE),
+        torch.tensor([1, 2], dtype=torch.int32, device=DEVICE),
+        torch.tensor([0, window, 2 * window], dtype=torch.int32, device=DEVICE),
+        record_rows=torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+        idx_mapping=torch.tensor([0, -1], dtype=torch.int32, device=DEVICE),
+    )
+    assert context.commit_lens[:2].tolist() == [2, 0]
+    assert not torch.equal(state[1], before_state[1])
+    torch.testing.assert_close(state[2], before_state[2], atol=0, rtol=0)
+    torch.testing.assert_close(conv[2], before_conv[2], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

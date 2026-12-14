@@ -87,9 +87,12 @@ class KdaCommit:
     [rows, H, Q, V] FP32 and key / gate records [rows, H, Q, 2K] BF16, all
     contiguous."""
 
-    def __init__(self, heads: int, window: int, align: bool = False):
+    def __init__(
+        self, heads: int, window: int, align: bool = False, indexed: bool = False
+    ):
         assert 1 <= window <= 8
         self.heads, self.window, self.align = heads, window, align
+        self.indexed = indexed
         self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
 
     @cute.jit
@@ -156,8 +159,11 @@ class KdaCommit:
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             )
-            corr_slot = corr_ptr + Int64(request) * Int64(corr_strides[layer])
-            kg_slot = kg_ptr + Int64(request) * Int64(kg_strides[layer])
+            record = Int64(request)
+            if cutlass.const_expr(self.indexed):
+                record = Int64(args[15][request])
+            corr_slot = corr_ptr + record * Int64(corr_strides[layer])
+            kg_slot = kg_ptr + record * Int64(kg_strides[layer])
 
             if tid == 0:
                 cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, PAGE_BYTES)

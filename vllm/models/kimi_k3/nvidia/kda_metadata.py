@@ -168,6 +168,7 @@ class KDARecoverSSMCommitMetadata:
     query_start_loc: torch.Tensor
     request_indices: torch.Tensor | None
     align: KDARecoverSSMAlignMetadata | None
+    record_rows: torch.Tensor | None = None
 
 
 @dataclass
@@ -182,19 +183,44 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     )
 
     def commit_recoverssm_state(
-        self, num_accepted_tokens: torch.Tensor
+        self,
+        num_accepted_tokens: torch.Tensor,
+        *,
+        idx_mapping: torch.Tensor | None = None,
     ) -> RecoverSSMPostprocessMetadata | None:
         commit = self.recoverssm_commit
         if commit is None:
             return None
         context = self.recoverssm_context
         assert context is not None
+        if idx_mapping is not None and hasattr(context, "deferred"):
+            raise RuntimeError(
+                "Deferred RecoverSSM does not support delayed PP commits"
+            )
         align = commit.align
+        request_indices = commit.request_indices
+        if idx_mapping is not None:
+            if request_indices is not None:
+                record_rows = idx_mapping[request_indices]
+            else:
+                record_rows = idx_mapping[: self.num_spec_decodes]
+            valid_rows = record_rows >= 0
+            record_rows = record_rows.clamp(min=0).to(torch.int32)
+            state_indices = torch.where(
+                valid_rows,
+                commit.state_indices[: self.num_spec_decodes, 0],
+                NULL_BLOCK_ID,
+            )
+        else:
+            record_rows = commit.record_rows
+            state_indices = commit.state_indices[: self.num_spec_decodes, 0]
         context.commit(
             num_accepted_tokens,
-            commit.state_indices[: self.num_spec_decodes, 0],
+            state_indices,
             commit.query_start_loc[: self.num_spec_decodes + 1],
             request_indices=commit.request_indices,
+            record_rows=record_rows,
+            idx_mapping=idx_mapping,
             block_table=align.block_table if align is not None else None,
             num_computed_tokens=(
                 align.num_computed_tokens if align is not None else None
@@ -222,6 +248,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
     recoverssm_pending: torch.Tensor | None
     recoverssm_request_slots: torch.Tensor | None
     recoverssm_record_rows: torch.Tensor
+    recoverssm_snapshot_commits: bool = False
 
     def __init__(
         self,
@@ -252,6 +279,10 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 dtype=torch.int32,
                 device=device,
             )
+            self.recoverssm_record_rows = torch.full(
+                (max_num_reqs,), -1, dtype=torch.int32, device=device
+            )
+            self.recoverssm_request_slots = None
 
     def _get_recoverssm_context(self) -> "KDARecoverSSMCommitContext":
         context = self.recoverssm_context
@@ -586,12 +617,44 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_computed_tokens=m.compute_num_computed_tokens(),
                     block_size=self.kv_cache_spec.block_size,
                 )
+            commit_state_indices = spec_state_indices_tensor
+            commit_query_start_loc = spec_query_start_loc
+            commit_request_indices = spec_request_indices
+            if self.recoverssm_snapshot_commits:
+                commit_state_indices = commit_state_indices.clone()
+                commit_query_start_loc = commit_query_start_loc.clone()
+                if commit_request_indices is not None:
+                    commit_request_indices = commit_request_indices.clone()
+                if align is not None:
+                    align = KDARecoverSSMAlignMetadata(
+                        block_table=align.block_table.clone(),
+                        num_computed_tokens=align.num_computed_tokens.clone(),
+                        block_size=align.block_size,
+                    )
             recoverssm_commit = KDARecoverSSMCommitMetadata(
-                state_indices=spec_state_indices_tensor,
-                query_start_loc=spec_query_start_loc,
-                request_indices=spec_request_indices,
+                state_indices=commit_state_indices,
+                query_start_loc=commit_query_start_loc,
+                request_indices=commit_request_indices,
                 align=align,
             )
+            slots = self.recoverssm_request_slots
+            if slots is None:
+                self.recoverssm_record_rows[:num_spec_decodes].copy_(
+                    torch.arange(
+                        num_spec_decodes,
+                        dtype=torch.int32,
+                        device=self.recoverssm_record_rows.device,
+                    )
+                )
+            else:
+                if spec_request_indices is not None:
+                    slots = slots[spec_request_indices]
+                live = min(num_spec_decodes, slots.shape[0])
+                self.recoverssm_record_rows[:live].copy_(slots[:live])
+                self.recoverssm_record_rows[live : max(m.num_reqs, live)].fill_(0)
+            recoverssm_commit.record_rows = self.recoverssm_record_rows[
+                :num_spec_decodes
+            ]
 
         flashinfer_prefill_query_start_loc = None
         flashinfer_prefill_seq_order = None

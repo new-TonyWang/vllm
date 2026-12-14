@@ -249,7 +249,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
         return values[:, ::2]
 
     def check(step, result):
-        if step < 0 or step % 5 == 0:
+        if step < 0 or step % 5 == 0 or step == 7:
             assert result is None
         else:
             assert result is not None
@@ -270,6 +270,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
             else:
                 assert result["draft_tokens"] is None
             assert result["sampled_tokens"].shape[1] == width
+            assert result["deferred_state"] == step
 
     for step in range(30):
         if not handler.is_last_rank:
@@ -282,6 +283,8 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
         recv_drafts = bool(num_speculative_steps and step % 4 >= 2)
         if step % 5 == 0:
             batch.prefill_len_np[:] = 100
+        if step == 7 and not handler.is_last_rank:
+            handler.req_idx_gen_np[batch.idx_mapping_np] += 1
         if step == 1:
             with pytest.raises(AssertionError):
                 if handler.is_last_rank:
@@ -322,7 +325,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
                 torch.distributed.recv(
                     torch.zeros(1), src=pp_group.last_rank, group=pp_group.cpu_group
                 )
-            handler.receive(batch, recv_drafts)
+            handler.receive(batch, recv_drafts, deferred_state=step)
         if (
             isinstance(handler.relay, _CpuSampledRelay)
             and step == 1

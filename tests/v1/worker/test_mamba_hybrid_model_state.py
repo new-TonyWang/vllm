@@ -999,7 +999,42 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
         num_accepted_tokens=num_accepted_tokens,
     )
 
-    metadata.commit_recoverssm_state.assert_called_once_with(num_sampled)
+    metadata.commit_recoverssm_state.assert_called_once_with(
+        num_sampled, idx_mapping=idx_mapping
+    )
+
+
+def test_recoverssm_pp_take_step_is_explicit_and_dummy_safe() -> None:
+    state = RecoverSSMState()
+    attn_groups = _recoverssm_attn_groups("layer")
+    dummy = Mock(spec=RecoverSSMMetadata)
+    real = Mock(spec=RecoverSSMMetadata)
+    real.commit_recoverssm_state.return_value = None
+    state.record_step({"layer": dummy}, attn_groups, for_capture=False)
+    state.record_step({"layer": real}, attn_groups, for_capture=False)
+    pending = state.take_step()
+    assert pending == (real,)
+    assert state.take_step() is None
+    state.commit_step(
+        0,
+        torch.tensor([0]),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    real.commit_recoverssm_state.assert_not_called()
+    num_sampled = torch.tensor([2], dtype=torch.int32)
+    idx_mapping = torch.tensor([0], dtype=torch.int32)
+    state.commit_step(
+        num_sampled,
+        idx_mapping,
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        step=pending,
+    )
+    real.commit_recoverssm_state.assert_called_once_with(
+        num_sampled, idx_mapping=idx_mapping
+    )
+    dummy.commit_recoverssm_state.assert_not_called()
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
