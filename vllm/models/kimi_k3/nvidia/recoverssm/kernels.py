@@ -110,6 +110,7 @@ def _compile_verify(
         dynamic_fake(2, bf16),  # output [T, HV]
         dynamic_fake(1, i32),  # query start [B + 1]
         dynamic_fake(1, i32),  # state slots [B]
+        dynamic_fake(1, i32),  # record rows [B]
         dynamic_fake(3, bf16),  # conv state
         dynamic_fake(2, conv_weight_dtype),  # conv weight [3HK, 4]
         dynamic_fake(1, i32),  # accepted tokens [B]
@@ -219,17 +220,20 @@ class CuteRecoverSSMVerify:
         conv_state: torch.Tensor,
         conv_weight: torch.Tensor,
         out: torch.Tensor,
+        record_rows: torch.Tensor | None = None,
     ) -> bool:
         """Verify `state_indices.shape[0]` requests. `mixed_qkv` [T, 3HK] is
         the raw projection (before the convolution), `raw_gate` [T, HK],
         `raw_beta` [T, H], `out` [T, HV]; `conv_state` is the stored
         [slots, 3HK, Q + 2] (dim first) or [slots, Q + 2, 3HK] page view.
-        Request `b` writes its verify records to row `b` of `records`.
-
         Returns False without launching when an activation does not start on a
         16-byte boundary (e.g. for an odd token offset into projection rows that
         are not 16-byte aligned): the caller then runs the Triton verify."""
         correction, key_gate = records.correction, records.key_gate
+        if record_rows is None:
+            record_rows = torch.arange(
+                state_indices.shape[0], dtype=torch.int32, device=state_indices.device
+            )
         static = (state, A_log, dt_bias, correction, key_gate, conv_state, conv_weight)
         key = tuple((t.data_ptr(), t.stride()) for t in static)
         if key not in self._checked:
@@ -261,6 +265,7 @@ class CuteRecoverSSMVerify:
             out,
             query_start_loc,
             state_indices,
+            record_rows,
             conv_state,
             conv_weight,
             num_accepted_tokens,
@@ -319,9 +324,10 @@ def _compile_commit(
         dynamic_fake(1, i32),  # destination slots [B]
         dynamic_fake(1, i32),  # boundary slots [B]
         dynamic_fake(1, i32),  # boundary lengths [B]
+        dynamic_fake(1, i32),  # record rows [B]
     )
     return cute.compile(
-        KdaCommit(heads, window, align),
+        KdaCommit(heads, window, align, indexed=True),
         *fakes,
         cutlass.Float32(0),
         cutlass.Int32(0),
@@ -342,6 +348,7 @@ def cute_recoverssm_commit(
     state_indices: torch.Tensor,
     batch: int,
     align: bool,
+    record_rows: torch.Tensor | None = None,
 ) -> None:
     """Fold the accepted tokens of a prepared commit plan into the state of all
     of `context`'s layers in one launch. It runs after sampling, outside CUDA
@@ -371,4 +378,5 @@ def cute_recoverssm_commit(
         context.boundary_recovery_lens[:batch],
         context.lower_bound,
         NULL_BLOCK_ID,
+        *(() if record_rows is None else (record_rows[:batch],)),
     )

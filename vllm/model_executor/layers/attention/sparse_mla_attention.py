@@ -1039,7 +1039,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     # exchanges need symmetric memory.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
-                    and current_platform.is_device_capability_family(100)
+                    and (
+                        current_platform.is_device_capability_family(90)
+                        or current_platform.is_device_capability_family(100)
+                    )
                     and symm_mem_available
                 )
             )

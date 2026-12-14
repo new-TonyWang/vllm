@@ -628,19 +628,53 @@ def test_recoverssm_spec_uses_one_state_slot_and_current_window(
         assert commit_metadata.align is None
         assert postprocess is None
     else:
+        assert commit_metadata.align is not None
         assert isinstance(postprocess, RecoverSSMPostprocessMetadata)
         assert postprocess.num_spec_decodes == 1
         assert postprocess.request_indices is commit_metadata.request_indices
-        assert postprocess.block_table is common_attn_metadata.block_table_tensor
-        assert (
-            postprocess.num_computed_tokens
-            is common_attn_metadata.compute_num_computed_tokens()
-        )
+        assert postprocess.block_table is commit_metadata.align.block_table
+        assert postprocess.num_computed_tokens is commit_metadata.align.num_computed_tokens
         assert postprocess.block_size == BLOCK_SIZE
     args = commit.call_args.args
     assert args[0] is num_accepted_tokens
     torch.testing.assert_close(args[1], commit_metadata.state_indices[:, 0])
     torch.testing.assert_close(args[2], commit_metadata.query_start_loc)
+
+
+def test_recoverssm_commit_snapshots_full_graph_staging() -> None:
+    batch = BatchSpec(seq_lens=[20], query_lens=[3])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, GPU_DEVICE).replace(
+        is_prefilling=torch.tensor([False])
+    )
+    builder = _make_builder(
+        KimiK3KDAMetadataBuilder,
+        num_speculative_tokens=2,
+        full_cuda_graph=True,
+        device=GPU_DEVICE,
+        use_recoverssm=True,
+    )
+    assert isinstance(builder, KimiK3KDAMetadataBuilder)
+    builder.recoverssm_snapshot_commits = True
+    first = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor([2], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    assert first.recoverssm_commit is not None
+    saved = first.recoverssm_commit.state_indices.clone()
+    second = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor([2], dtype=torch.int32),
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    assert second.recoverssm_commit is not None
+    assert (
+        first.recoverssm_commit.state_indices.data_ptr()
+        != second.recoverssm_commit.state_indices.data_ptr()
+    )
+    torch.testing.assert_close(first.recoverssm_commit.state_indices, saved)
 
 
 def test_recoverssm_distinguishes_draftless_decode_from_one_token_prefill():

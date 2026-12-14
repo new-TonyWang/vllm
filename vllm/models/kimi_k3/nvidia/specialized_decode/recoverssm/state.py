@@ -124,10 +124,17 @@ class _DeferredStepCommit:
 
     def commit(self, *args, **kwargs) -> None:
         deferred = self.deferred
+        record_rows = kwargs.pop("record_rows", None)
+        idx_mapping = kwargs.pop("idx_mapping", None)
+        if idx_mapping is not None:
+            deferred.record_rows = record_rows
         self.context.commit(  # type: ignore[misc]
             *args,
             **kwargs,
-            record_rows=deferred.record_rows,
+            idx_mapping=idx_mapping,
+            record_rows=(
+                deferred.record_rows if record_rows is None else record_rows
+            ),
             pending=deferred.pending,
             eager=deferred.eager,
         )

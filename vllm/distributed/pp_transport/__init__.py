@@ -182,33 +182,6 @@ class PPBroadcast(ABC):
         """Other ranks: receive this step's tensors into new ones of `shapes`."""
 
 
-class NcclBroadcast(PPBroadcast):
-    """`PPBroadcast` over a device process group."""
-
-    def __init__(
-        self,
-        group: torch.distributed.ProcessGroup,
-        src: int,
-        specs: dict[str, BroadcastSpec],
-        device: torch.device,
-    ) -> None:
-        self.group, self.src, self.device = group, src, device
-        self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
-
-    def send(self, tensors: dict[str, torch.Tensor]) -> None:
-        for t in tensors.values():
-            torch.distributed.broadcast(t.contiguous(), src=self.src, group=self.group)
-
-    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
-        out = {
-            k: torch.empty(shape, dtype=self.dtypes[k], device=self.device)
-            for k, shape in shapes.items()
-        }
-        for t in out.values():
-            torch.distributed.broadcast(t, src=self.src, group=self.group)
-        return out
-
-
 def create_pp_transport(
     vllm_config: "VllmConfig",
     persistent: IntermediateTensors | None,
@@ -265,8 +238,6 @@ def create_pp_transport(
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
         return NcclTransport(pp_group, specs)
-    if pp_handler is not None:
-        pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
         "PP transport: copy engines (broadcasts: %s)",
         ", ".join(transport.broadcasts) or "none",
