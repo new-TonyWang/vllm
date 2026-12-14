@@ -17,9 +17,8 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
     ncclWaitSignalDesc,
 )
 
-# One int64 token and two int32 counts (sampled, rejected) per request.
 _TOKEN_BYTES = torch.int64.itemsize
-_BYTES_PER_REQUEST = _TOKEN_BYTES + 2 * torch.int32.itemsize
+_COUNT_BYTES = 2 * torch.int32.itemsize
 
 
 class NcclRmaSampledRelay:
@@ -36,16 +35,27 @@ class NcclRmaSampledRelay:
         device: torch.device,
         max_num_reqs: int,
         depth: int,
+        max_sample_len: int = 1,
+        num_speculative_steps: int = 0,
     ) -> None:
         if device.type != "cuda" or torch.distributed.get_world_size(group) < 2:
             raise ValueError("NCCL RMA sampled-token relay requires CUDA and PP >= 2")
-        if max_num_reqs <= 0 or depth <= 0:
+        if min(max_num_reqs, depth, max_sample_len) <= 0 or num_speculative_steps < 0:
             raise ValueError("RMA window dimensions must be positive")
         self.device = device
         self.depth = depth
         self.max_num_reqs = max_num_reqs
-        self.stride = max_num_reqs * _BYTES_PER_REQUEST
+        self.max_sample_len = max_sample_len
+        self.num_speculative_steps = num_speculative_steps
+        self.draft_offset = max_num_reqs * (
+            max_sample_len * _TOKEN_BYTES + _COUNT_BYTES
+        )
+        self.stride = (
+            self.draft_offset + max_num_reqs * num_speculative_steps * _TOKEN_BYTES
+        )
         self.sequence = 0
+        self.draft_sequence = 0
+        self.draft_slot: tuple[int, int] | None = None
         self.ptr = buffer_type()
         self.window = None
         self.buffer = None
@@ -92,22 +102,53 @@ class NcclRmaSampledRelay:
     def _wait(self) -> None:
         self.nccl.ncclWaitSignal(self.wait_desc, self.comm.comm, self.stream_ptr)
 
-    def _slot(self, num_reqs: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+    def _slot(
+        self, num_reqs: int, sample_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
         if self.closed:
             raise RuntimeError("NCCL RMA relay is closed")
         if not 0 < num_reqs <= self.max_num_reqs:
             raise ValueError("Sampled-token count exceeds the registered RMA window")
+        if not 1 <= sample_len <= self.max_sample_len:
+            raise ValueError("Sample length exceeds the registered RMA window")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Submit the RMA relay outside model CUDA graph capture")
         offset = self.sequence % self.depth * self.stride
         assert self.buffer is not None
-        slot = self.buffer[offset : offset + num_reqs * _BYTES_PER_REQUEST]
-        token_bytes = num_reqs * _TOKEN_BYTES
+        token_bytes = num_reqs * sample_len * _TOKEN_BYTES
+        slot = self.buffer[offset : offset + token_bytes + num_reqs * _COUNT_BYTES]
         return (
-            slot[:token_bytes].view(torch.int64).view(num_reqs, 1),
+            slot[:token_bytes].view(torch.int64).view(num_reqs, sample_len),
             slot[token_bytes:].view(torch.int32).view(2, num_reqs),
             offset,
         )
+
+    def _drafts(self, num_reqs: int, offset: int) -> torch.Tensor:
+        assert self.buffer is not None
+        start = offset + self.draft_offset
+        size = num_reqs * self.num_speculative_steps * _TOKEN_BYTES
+        return (
+            self.buffer[start : start + size]
+            .view(torch.int64)
+            .view(num_reqs, self.num_speculative_steps)
+        )
+
+    def _put(self, offset: int, nbytes: int) -> None:
+        assert self.ptr.value is not None and self.window is not None
+        for peer in self.peers:
+            self.nccl.ncclPutSignal(
+                buffer_type(self.ptr.value + offset),
+                nbytes,
+                ncclDataTypeEnum.ncclUint8,
+                peer,
+                self.window,
+                offset,
+                0,
+                0,
+                0,
+                self.comm.comm,
+                self.stream_ptr,
+            )
 
     def post_send(
         self,
@@ -119,7 +160,7 @@ class NcclRmaSampledRelay:
         assert self.is_sender
         n = sampled_tokens.shape[0]
         if (
-            sampled_tokens.shape != (n, 1)
+            sampled_tokens.ndim != 2
             or sampled_tokens.dtype != torch.int64
             or num_sampled.shape != (n,)
             or num_rejected.shape != (n,)
@@ -131,7 +172,7 @@ class NcclRmaSampledRelay:
             )
         ):
             raise ValueError("Invalid RMA sampled-token payload")
-        dst, counts, offset = self._slot(n)
+        dst, counts, offset = self._slot(n, sampled_tokens.shape[1])
         assert self.ptr.value is not None
         with torch.cuda.stream(self.stream):
             self.stream.wait_stream(main_stream)
@@ -141,24 +182,11 @@ class NcclRmaSampledRelay:
             dst.copy_(sampled_tokens)
             counts[0].copy_(num_sampled)
             counts[1].copy_(num_rejected)
-            for peer in self.peers:
-                assert self.window is not None
-                self.nccl.ncclPutSignal(
-                    buffer_type(self.ptr.value + offset),
-                    n * _BYTES_PER_REQUEST,
-                    ncclDataTypeEnum.ncclUint8,
-                    peer,
-                    self.window,
-                    offset,
-                    0,
-                    0,
-                    0,
-                    self.comm.comm,
-                    self.stream_ptr,
-                )
+            self._put(offset, dst.numel() * _TOKEN_BYTES + n * _COUNT_BYTES)
         for tensor in (sampled_tokens, num_sampled, num_rejected):
             tensor.record_stream(self.stream)
         self.sequence += 1
+        self.draft_slot = (n, offset)
 
     def post_recv(
         self,
@@ -168,9 +196,9 @@ class NcclRmaSampledRelay:
         main_stream: torch.cuda.Stream,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.cuda.Event]:
         assert not self.is_sender
-        if sample_len != 1 or recv_drafts:
-            raise ValueError("NCCL RMA sampled-token relay does not support drafts")
-        src, counts, _ = self._slot(num_reqs)
+        if recv_drafts and not self.num_speculative_steps:
+            raise ValueError("No draft tokens configured for the RMA relay")
+        src, counts, offset = self._slot(num_reqs, sample_len)
         with torch.cuda.stream(self.stream):
             self.stream.wait_stream(main_stream)
             sampled = torch.empty_like(src)
@@ -178,6 +206,12 @@ class NcclRmaSampledRelay:
             self._wait()
             sampled.copy_(src)
             combined.copy_(counts)
+            drafts = None
+            if recv_drafts:
+                draft_src = self._drafts(num_reqs, offset)
+                drafts = torch.empty_like(draft_src)
+                self._wait()
+                drafts.copy_(draft_src)
             self.nccl.ncclSignal(
                 self.sender,
                 0,
@@ -190,24 +224,44 @@ class NcclRmaSampledRelay:
         # Only these allocator-owned copies escape; the CAI slot stays private.
         sampled.record_stream(main_stream)
         combined.record_stream(main_stream)
+        if drafts is not None:
+            drafts.record_stream(main_stream)
         self.sequence += 1
-        return sampled, combined, None, event
+        self.draft_sequence += int(recv_drafts)
+        return sampled, combined, drafts, event
 
     def post_send_drafts(
         self, draft_tokens: torch.Tensor, main_stream: torch.cuda.Stream
     ) -> None:
-        raise NotImplementedError(
-            "NCCL RMA sampled-token relay does not support drafts"
-        )
+        assert self.is_sender
+        if self.closed:
+            raise RuntimeError("NCCL RMA relay is closed")
+        if not self.num_speculative_steps or self.draft_slot is None:
+            raise ValueError("Drafts require an unmatched sampled-token send")
+        n, offset = self.draft_slot
+        if (
+            draft_tokens.shape != (n, self.num_speculative_steps)
+            or draft_tokens.dtype != torch.int64
+            or draft_tokens.device != self.device
+        ):
+            raise ValueError("Invalid RMA draft-token payload")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Submit the RMA relay outside model CUDA graph capture")
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_stream(main_stream)
+            self._drafts(n, offset).copy_(draft_tokens)
+            self._put(offset + self.draft_offset, draft_tokens.numel() * _TOKEN_BYTES)
+        draft_tokens.record_stream(self.stream)
+        self.draft_slot = None
+        self.draft_sequence += 1
 
     def close(self) -> None:
         if self.closed:
             return
-        sequences: list[int | None] = [None] * self.comm.world_size
-        torch.distributed.all_gather_object(
-            sequences, self.sequence, group=self.comm.group
-        )
-        if any(sequence != self.sequence for sequence in sequences):
+        sequences: list[tuple[int, int] | None] = [None] * self.comm.world_size
+        submitted = (self.sequence, self.draft_sequence)
+        torch.distributed.all_gather_object(sequences, submitted, group=self.comm.group)
+        if any(sequence != submitted for sequence in sequences):
             raise RuntimeError(
                 f"Mismatched RMA send/receive counts at close: {sequences}; "
                 "terminate the workers without freeing in-flight windows"

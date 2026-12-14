@@ -101,10 +101,11 @@ def run_rma_sampled_fifo(group, device, max_num_reqs=1024):
         with pytest.raises(ValueError, match="exceeds"):
             relay.post_recv(max_num_reqs + 1, 1, False, main)
         for sample_len, recv_drafts in ((2, False), (1, True)):
-            with pytest.raises(ValueError, match="drafts"):
+            with pytest.raises(ValueError):
                 relay.post_recv(1, sample_len, recv_drafts, main)
-    with pytest.raises(NotImplementedError, match="drafts"):
-        relay.post_send_drafts(torch.empty(1, 1, device=device), main)
+    if relay.is_sender:
+        with pytest.raises(ValueError, match="Drafts"):
+            relay.post_send_drafts(torch.empty(1, 1, device=device), main)
     # Establish lazy RMA connections before deliberately withholding a receive.
     if relay.is_sender:
         relay.post_send(
@@ -173,11 +174,13 @@ def rma_sampled_fifo_worker():
     with ensure_current_vllm_config():
         ensure_model_parallel_initialized(1, get_world_group().world_size)
     run_sampled_pp_handler(get_world_group().device)
+    run_sampled_pp_handler(get_world_group().device, num_speculative_steps=5)
     destroy_model_parallel()
     if get_world_group().world_size == 4:
         with ensure_current_vllm_config():
             ensure_model_parallel_initialized(2, 2)
         run_sampled_pp_handler(get_world_group().device)
+        run_sampled_pp_handler(get_world_group().device, num_speculative_steps=5)
         destroy_model_parallel()
 
 
@@ -232,7 +235,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
     backend = envs.VLLM_PP_SAMPLED_BROADCAST
     expected = {
         "nccl": "_NcclSampledRelay",
-        "cpu": "_NcclSampledRelay" if num_speculative_steps else "_CpuSampledRelay",
+        "cpu": "_CpuSampledRelay",
         "rma": "NcclRmaSampledRelay",
     }[backend]
     assert type(handler.relay).__name__ == expected
@@ -240,26 +243,43 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
     assert not hasattr(handler, "broadcast_stream")
     buffers = InputBuffers(17, 17, device)
 
+    def tokens(n, width, step):
+        # Distinct columns/rows detect packing mistakes; the source is strided.
+        values = (torch.arange(n * width * 2, device=device) + step * 1000).view(n, -1)
+        return values[:, ::2]
+
     def check(step, result):
         if step < 0 or step % 5 == 0:
             assert result is None
         else:
             assert result is not None
-            assert torch.all(result["sampled_tokens"] == step).item(), (
-                step,
-                result["sampled_tokens"].cpu().tolist(),
+            width = num_speculative_steps + 1 if step % 2 else 1
+            n = (1, 17, 3)[step % 3]
+            torch.testing.assert_close(
+                result["sampled_tokens"], tokens(n, width, step), rtol=0, atol=0
             )
-            assert torch.all(result["num_sampled"] == 1).item()
-            assert torch.all(result["num_rejected"] == 0).item()
-            if num_speculative_steps:
-                assert torch.all(result["draft_tokens"] == step + 100).item()
+            assert torch.all(result["num_sampled"] == step % width + 1).item()
+            assert torch.all(result["num_rejected"] == width - step % width - 1).item()
+            if num_speculative_steps and step % 4 >= 2:
+                torch.testing.assert_close(
+                    result["draft_tokens"],
+                    tokens(n, num_speculative_steps, step + 100),
+                    rtol=0,
+                    atol=0,
+                )
+            else:
+                assert result["draft_tokens"] is None
+            assert result["sampled_tokens"].shape[1] == width
 
     for step in range(30):
         if not handler.is_last_rank:
             check(step - pp_size, handler.get_prev_sampled_outputs())
         n = (1, 17, 3)[step % 3]
         batch = InputBatch.make_dummy(n, n, buffers)
-        batch.num_draft_tokens = num_speculative_steps
+        # Verified drafts and the next proposals vary independently (e.g. K=0).
+        batch.num_draft_tokens = num_speculative_steps if step % 2 else 0
+        sample_len = num_speculative_steps + 1 if batch.num_draft_tokens else 1
+        recv_drafts = bool(num_speculative_steps and step % 4 >= 2)
         if step % 5 == 0:
             batch.prefill_len_np[:] = 100
         if step == 1:
@@ -275,24 +295,22 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
                     )
         if handler.is_last_rank:
             handler.broadcast(
+                tokens(n, sample_len, step),
                 torch.full(
-                    (n, num_speculative_steps + 1),
-                    step,
-                    dtype=torch.int64,
+                    (n,), step % sample_len + 1, dtype=torch.int32, device=device
+                ),
+                torch.full(
+                    (n,),
+                    sample_len - step % sample_len - 1,
+                    dtype=torch.int32,
                     device=device,
                 ),
-                torch.ones(n, dtype=torch.int32, device=device),
-                torch.zeros(n, dtype=torch.int32, device=device),
                 batch,
             )
-            if num_speculative_steps:
+            if recv_drafts:
+                drafts = tokens(n, num_speculative_steps, step + 100)
                 handler.broadcast_drafts(
-                    torch.full(
-                        (n, num_speculative_steps),
-                        step + 100,
-                        dtype=torch.int64,
-                        device=device,
-                    )
+                    drafts.contiguous() if backend == "nccl" else drafts
                 )
         else:
             if (
@@ -304,7 +322,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
                 torch.distributed.recv(
                     torch.zeros(1), src=pp_group.last_rank, group=pp_group.cpu_group
                 )
-            handler.receive(batch, bool(num_speculative_steps))
+            handler.receive(batch, recv_drafts)
         if (
             isinstance(handler.relay, _CpuSampledRelay)
             and step == 1
@@ -321,7 +339,7 @@ def run_sampled_pp_handler(device, num_speculative_steps=0):
         with pytest.raises(RuntimeError, match="closed"):
             if handler.is_last_rank:
                 handler.broadcast(
-                    torch.zeros((n, 1), dtype=torch.int64, device=device),
+                    torch.zeros((n, sample_len), dtype=torch.int64, device=device),
                     torch.ones(n, dtype=torch.int32, device=device),
                     torch.zeros(n, dtype=torch.int32, device=device),
                     batch,
@@ -343,7 +361,7 @@ def sampled_fifo_worker():
             ensure_model_parallel_initialized(tp_size, pp_size)
         for _ in range(3):
             run_sampled_pp_handler(get_world_group().device)
-        run_sampled_pp_handler(get_world_group().device, num_speculative_steps=2)
+        run_sampled_pp_handler(get_world_group().device, num_speculative_steps=5)
         destroy_model_parallel()
 
 

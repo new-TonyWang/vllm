@@ -115,6 +115,7 @@ class _CpuSampledRelay:
         max_num_reqs: int,
         max_sample_len: int,
         pool_depth: int,
+        num_speculative_steps: int = 0,
     ) -> None:
         from torch.distributed.constants import default_pg_timeout
 
@@ -123,8 +124,16 @@ class _CpuSampledRelay:
         self.group = group
         self.src_rank = src_rank
         self.device = device
+        self.max_num_reqs = max_num_reqs
+        self.max_sample_len = max_sample_len
+        self.num_speculative_steps = num_speculative_steps
         self.stream = torch.cuda.Stream(device)
-        self.max_bytes = self._nbytes(max_num_reqs, max_sample_len)
+        self.max_bytes = self._nbytes(
+            max_num_reqs, max_sample_len + num_speculative_steps
+        )
+        # Sends queue sampled and draft copies separately; receives hold one buffer.
+        if num_speculative_steps and torch.distributed.get_rank() == src_rank:
+            pool_depth *= 2
         self._free = deque(
             torch.empty(self.max_bytes, dtype=torch.uint8, pin_memory=True)
             for _ in range(max(2, pool_depth))
@@ -201,6 +210,11 @@ class _CpuSampledRelay:
             raise self.error
         sampled_tokens = sampled_tokens.contiguous()
         num_reqs, sample_len = sampled_tokens.shape
+        if (
+            not 0 < num_reqs <= self.max_num_reqs
+            or not 1 <= sample_len <= self.max_sample_len
+        ):
+            raise ValueError("Sampled-token payload exceeds the CPU relay buffer")
         assert sampled_tokens.dtype == torch.int64
         assert num_sampled.dtype == num_rejected.dtype == torch.int32
         buf = self._acquire()
@@ -236,19 +250,36 @@ class _CpuSampledRelay:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, _CpuRecv]:
         if self.error is not None:
             raise self.error
-        if sample_len != 1 or recv_drafts:
-            raise ValueError("CPU sampled-token relay does not support draft tokens")
+        if (
+            not 0 < num_reqs <= self.max_num_reqs
+            or not 1 <= sample_len <= self.max_sample_len
+        ):
+            raise ValueError("Sampled-token payload exceeds the CPU relay buffer")
+        if recv_drafts and not self.num_speculative_steps:
+            raise ValueError("No draft tokens configured for the CPU relay")
         with torch.cuda.stream(main_stream):
             sampled_tokens = torch.empty(
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
+            draft_tokens = (
+                torch.empty(
+                    num_reqs,
+                    self.num_speculative_steps,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                if recv_drafts
+                else None
+            )
             ready = torch.cuda.current_stream(self.device).record_event()
         buf = self._acquire()
         handle = _CpuRecv()
         # Written on the relay stream, read on the main stream.
         sampled_tokens.record_stream(self.stream)
         combined.record_stream(self.stream)
+        if draft_tokens is not None:
+            draft_tokens.record_stream(self.stream)
 
         def recv() -> None:
             try:
@@ -258,12 +289,25 @@ class _CpuSampledRelay:
                 torch.distributed.broadcast(
                     buf[:nbytes], src=self.src_rank, group=self.group
                 )
+                draft_src = None
+                if draft_tokens is not None:
+                    end = nbytes + draft_tokens.numel() * torch.int64.itemsize
+                    draft_src = buf[nbytes:end]
+                    torch.distributed.broadcast(
+                        draft_src, src=self.src_rank, group=self.group
+                    )
                 with torch.cuda.stream(self.stream):
                     # Allocator reuse on the caller stream must finish first.
                     self.stream.wait_event(ready)
                     sampled_tokens.copy_(src_sampled, non_blocking=True)
                     combined[0].copy_(src_sampled_n, non_blocking=True)
                     combined[1].copy_(src_rejected_n, non_blocking=True)
+                    if draft_tokens is not None:
+                        assert draft_src is not None
+                        draft_tokens.copy_(
+                            draft_src.view(torch.int64).view_as(draft_tokens),
+                            non_blocking=True,
+                        )
                     handle.event.record(self.stream)
                 handle.enqueued.set()
             except BaseException as e:  # noqa: BLE001
@@ -277,12 +321,41 @@ class _CpuSampledRelay:
             self._release(buf)
 
         self.tasks.put(recv)
-        return sampled_tokens, combined, None, handle
+        return sampled_tokens, combined, draft_tokens, handle
 
     def post_send_drafts(
         self, draft_tokens: torch.Tensor, main_stream: torch.cuda.Stream
     ) -> None:
-        raise NotImplementedError("CPU sampled-token relay does not support drafts")
+        if self.error is not None:
+            raise self.error
+        if (
+            not self.num_speculative_steps
+            or draft_tokens.ndim != 2
+            or not 0 < draft_tokens.shape[0] <= self.max_num_reqs
+            or draft_tokens.shape[1] != self.num_speculative_steps
+            or draft_tokens.dtype != torch.int64
+        ):
+            raise ValueError("Invalid CPU draft-token payload")
+        buf = self._acquire()
+        nbytes = draft_tokens.numel() * torch.int64.itemsize
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_stream(main_stream)
+            buf[:nbytes].view(torch.int64).view_as(draft_tokens).copy_(
+                draft_tokens, non_blocking=True
+            )
+            ready = self.stream.record_event()
+        draft_tokens.record_stream(self.stream)
+
+        def send() -> None:
+            try:
+                ready.synchronize()
+                torch.distributed.broadcast(
+                    buf[:nbytes], src=self.src_rank, group=self.group
+                )
+            finally:
+                self._release(buf)
+
+        self.tasks.put(send)
 
     def close(self) -> None:
         """Drain queued broadcasts/copies before releasing the PP process group."""
@@ -392,21 +465,19 @@ def _create_sampled_relay(
     num_speculative_steps: int,
 ) -> _SampledRelay:
     if backend == "rma":
-        if (
-            num_speculative_steps
-            or pp_group.world_size < 2
-            or not current_platform.is_cuda()
-        ):
-            raise ValueError(
-                "RMA sampled-token broadcast requires CUDA PP >= 2 and no "
-                "speculative decoding"
-            )
+        if pp_group.world_size < 2 or not current_platform.is_cuda():
+            raise ValueError("RMA sampled-token broadcast requires CUDA PP >= 2")
         from vllm.distributed.device_communicators.nccl_rma import (
             NcclRmaSampledRelay,
         )
 
         relay = NcclRmaSampledRelay(
-            pp_group.cpu_group, device, max_num_reqs, ring_depth + 2
+            pp_group.cpu_group,
+            device,
+            max_num_reqs,
+            ring_depth + 2,
+            max_sample_len,
+            num_speculative_steps,
         )
         logger.info_once(
             "PP sampled-token broadcast uses NCCL Zero-SM RMA "
@@ -416,7 +487,7 @@ def _create_sampled_relay(
         )
         return relay
 
-    if backend == "cpu" and not num_speculative_steps:
+    if backend == "cpu":
         cpu_relay = _CpuSampledRelay(
             pp_group.make_sibling_cpu_group(group_desc="pp_broadcast_cpu"),
             pp_group.last_rank,
@@ -424,6 +495,7 @@ def _create_sampled_relay(
             max_num_reqs,
             max_sample_len,
             ring_depth + 2,
+            num_speculative_steps,
         )
         logger.info_once(
             "PP sampled-token broadcast runs over gloo (%d bytes/step, "
@@ -433,13 +505,7 @@ def _create_sampled_relay(
         )
         return cpu_relay
 
-    if backend == "cpu":
-        logger.warning_once(
-            "VLLM_PP_SAMPLED_BROADCAST=cpu is unavailable with %d speculative "
-            "steps; falling back to NCCL because draft tokens have no CPU path.",
-            num_speculative_steps,
-        )
-    if backend not in ("nccl", "cpu"):
+    if backend != "nccl":
         raise ValueError(f"Unsupported VLLM_PP_SAMPLED_BROADCAST value: {backend!r}")
     return _NcclSampledRelay(
         pp_group.make_sibling_device_group(group_desc="pp_broadcast"),
