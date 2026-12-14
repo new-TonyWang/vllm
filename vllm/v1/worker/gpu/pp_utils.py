@@ -332,6 +332,7 @@ class _CpuSampledRelay:
         if (
             not self.num_speculative_steps
             or draft_tokens.ndim != 2
+            or draft_tokens.device != self.device
             or not 0 < draft_tokens.shape[0] <= self.max_num_reqs
             or draft_tokens.shape[1] != self.num_speculative_steps
             or draft_tokens.dtype != torch.int64
@@ -502,7 +503,7 @@ def _create_sampled_relay(
             "PP sampled-token broadcast runs over gloo (%d bytes/step, "
             "pool depth %d); no SM is held while waiting on the peer.",
             cpu_relay.max_bytes,
-            ring_depth + 2,
+            len(cpu_relay._free),
         )
         return cpu_relay
 

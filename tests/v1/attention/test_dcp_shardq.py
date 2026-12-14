@@ -22,8 +22,14 @@ from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.utils.import_utils import has_cutedsl
 
 pytestmark = pytest.mark.skipif(
-    not (current_platform.is_device_capability_family(100) and has_cutedsl()),
-    reason="CuTe DSL on SM100 is required",
+    not (
+        (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(100)
+        )
+        and has_cutedsl()
+    ),
+    reason="CuTe DSL on SM90/SM100 is required",
 )
 
 PAGE = 64

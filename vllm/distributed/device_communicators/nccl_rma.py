@@ -203,13 +203,13 @@ class NcclRmaSampledRelay:
             self.stream.wait_stream(main_stream)
             sampled = torch.empty_like(src)
             combined = torch.empty_like(counts)
+            draft_src = self._drafts(num_reqs, offset) if recv_drafts else None
+            drafts = torch.empty_like(draft_src) if draft_src is not None else None
             self._wait()
             sampled.copy_(src)
             combined.copy_(counts)
-            drafts = None
             if recv_drafts:
-                draft_src = self._drafts(num_reqs, offset)
-                drafts = torch.empty_like(draft_src)
+                assert draft_src is not None and drafts is not None
                 self._wait()
                 drafts.copy_(draft_src)
             self.nccl.ncclSignal(
